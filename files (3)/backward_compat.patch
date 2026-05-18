@@ -1,0 +1,682 @@
+Патч обратной совместимости: v0.11.0 ↔ v1.8.3-wv-r5
+======================================================
+
+Файл применяется к базе v1.8.3-wv-r5 и добавляет поддержку
+старых клиентов v0.11.0 (и сервера) без нарушения новой логики.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+diff --git a/server/options.go b/server/options.go
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+--- a/server/options.go
++++ b/server/options.go
+@@ -8,6 +8,10 @@ type serverOptions struct {
+ 	listen      string
+ 	connect     string
+ 	udpConnect  string
+ 	tcpConnect  string
+ 	vlessMode   bool
+ 	sessionMode string
+ 	tuiMode     string
++
++	// Compat v0.11.0: ChaCha20-XOR wrap-mode (было -wrap / -wrap-key / -gen-wrap-key)
++	wrapMode    bool
++	wrapKeyHex  string
++	genWrapKey  bool
+
+ 	wbStreamRoomID      string
+ 	wbStreamDisplayName string
+ 	wbStreamE2ESecret   string
+ }
+
+ func newServerFlagSet(program string, output io.Writer) (*flag.FlagSet, *serverOptions) {
++	// ... существующие флаги ...
++	fs.BoolVar(&opts.wrapMode,   "wrap",         false, "WRAP mode: ChaCha20-XOR obfuscate DTLS packets (compat v0.11.0)")
++	fs.StringVar(&opts.wrapKeyHex,"wrap-key",    "", "32-byte hex shared key for -wrap (64 hex chars, compat v0.11.0)")
++	fs.BoolVar(&opts.genWrapKey, "gen-wrap-key", false, "print fresh -wrap-key and exit (compat v0.11.0)")
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+diff --git a/server/wrap_compat.go b/server/wrap_compat.go  (новый файл)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+--- /dev/null
++++ b/server/wrap_compat.go
+
+// wrap_compat.go — ChaCha20-XOR DTLS obfuscation layer, порт из v0.11.0.
+// Позволяет серверу v1.8.3 принимать клиентов v0.11.0 с флагом -wrap.
+// Wire-формат идентичен server/wrap.go из v0.11.0.
+
+package main
+
+import (
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	dtlsnet "github.com/pion/dtls/v3/pkg/net"
+	pionudp "github.com/pion/transport/v4/udp"
+	"golang.org/x/crypto/chacha20poly1305"
+)
+
+const (
+	compatWrapKeyLen    = 32
+	compatWrapRTPHdrLen = 12
+	compatWrapNonceLen  = 12
+	compatWrapTagLen    = 16
+	compatWrapHeaderLen = compatWrapRTPHdrLen + compatWrapNonceLen
+	compatWrapOverhead  = compatWrapHeaderLen + compatWrapTagLen
+	compatWrapRTPVer    = 0x80
+	compatWrapRTPPT     = 0x6F
+	compatWrapTSStep    = 960
+)
+
+// compatBufPool устраняет выделение памяти на горячем пути чтения/записи.
+var compatBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 1600+compatWrapOverhead)
+		return &b
+	},
+}
+
+// compatWrapState хранит AEAD-экземпляр, общий для всех соединений под одним ключом.
+type compatWrapState struct {
+	aead cipher.AEAD
+}
+
+func newCompatWrapState(key []byte) (*compatWrapState, error) {
+	if len(key) != compatWrapKeyLen {
+		return nil, fmt.Errorf("compat wrap: key must be %d bytes (got %d)", compatWrapKeyLen, len(key))
+	}
+	aead, err := chacha20poly1305.New(key)
+	if err != nil {
+		return nil, fmt.Errorf("compat wrap: aead init: %w", err)
+	}
+	return &compatWrapState{aead: aead}, nil
+}
+
+// ParseCompatWrapKey декодирует hex-строку в 32-байтовый ключ.
+func ParseCompatWrapKey(hexKey string) ([]byte, error) {
+	key, err := hex.DecodeString(hexKey)
+	if err != nil {
+		return nil, fmt.Errorf("-wrap-key invalid hex: %w", err)
+	}
+	if len(key) != compatWrapKeyLen {
+		return nil, fmt.Errorf("-wrap-key must decode to %d bytes (got %d)", compatWrapKeyLen, len(key))
+	}
+	return key, nil
+}
+
+// GenCompatWrapKey генерирует случайный ключ и возвращает его hex-строкой.
+func GenCompatWrapKey() (string, error) {
+	key := make([]byte, compatWrapKeyLen)
+	if _, err := rand.Read(key); err != nil {
+		return "", fmt.Errorf("gen-wrap-key: rand.Read: %w", err)
+	}
+	return hex.EncodeToString(key), nil
+}
+
+// ListenWrappedCompat открывает UDP-listener с ChaCha20-XOR оберткой.
+// Возвращает dtlsnet.PacketListener, который прозрачно де/шифрует трафик
+// совместимо с клиентом v0.11.0.
+func ListenWrappedCompat(addr *net.UDPAddr, key []byte) (dtlsnet.PacketListener, error) {
+	ws, err := newCompatWrapState(key)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := pionudp.Listen("udp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("compat wrap: udp listen: %w", err)
+	}
+	return &compatWrapPacketListener{
+		inner: dtlsnet.PacketListenerFromListener(inner),
+		ws:    ws,
+	}, nil
+}
+
+type compatWrapPacketListener struct {
+	inner dtlsnet.PacketListener
+	ws    *compatWrapState
+}
+
+func (l *compatWrapPacketListener) Accept() (net.PacketConn, net.Addr, error) {
+	pc, addr, err := l.inner.Accept()
+	if err != nil {
+		return pc, addr, err
+	}
+	c := &compatWrapPacketConn{inner: pc, ws: l.ws}
+
+	var rnd [16]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return nil, addr, fmt.Errorf("compat wrap: rand init: %w", err)
+	}
+	copy(c.sessionID[:], rnd[0:4])
+	copy(c.ssrc[:], rnd[4:8])
+	c.sessionID[0] |= 0x80 // server устанавливает MSB; client сбрасывает
+	c.ssrc[0] |= 0x80
+	c.seq.Store(uint32(binary.BigEndian.Uint16(rnd[8:10])))
+	c.timestamp.Store(binary.BigEndian.Uint32(rnd[10:14]))
+
+	var cb [8]byte
+	if _, err := rand.Read(cb[:]); err != nil {
+		return nil, addr, fmt.Errorf("compat wrap: counter rand: %w", err)
+	}
+	c.counter.Store(binary.BigEndian.Uint64(cb[:]))
+	return c, addr, nil
+}
+
+func (l *compatWrapPacketListener) Close() error   { return l.inner.Close() }
+func (l *compatWrapPacketListener) Addr() net.Addr { return l.inner.Addr() }
+
+type compatWrapPacketConn struct {
+	inner     net.PacketConn
+	ws        *compatWrapState
+	sessionID [4]byte
+	ssrc      [4]byte
+	counter   atomic.Uint64
+	seq       atomic.Uint32
+	timestamp atomic.Uint32
+}
+
+func (c *compatWrapPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	bp := compatBufPool.Get().(*[]byte)
+	buf := *bp
+	need := len(p) + compatWrapOverhead
+	if cap(buf) < need {
+		buf = make([]byte, need)
+		*bp = buf
+	}
+	defer compatBufPool.Put(bp)
+
+	n, addr, err := c.inner.ReadFrom(buf[:cap(buf)])
+	if err != nil {
+		return 0, addr, err
+	}
+	wire := buf[:n]
+	if len(wire) < compatWrapOverhead {
+		return 0, addr, errors.New("compat wrap: packet too short")
+	}
+	nonce := wire[compatWrapRTPHdrLen : compatWrapRTPHdrLen+compatWrapNonceLen]
+	aad := wire[:compatWrapHeaderLen]
+	ct := wire[compatWrapHeaderLen:]
+
+	plain, err := c.ws.aead.Open(ct[:0], nonce, ct, aad)
+	if err != nil {
+		return 0, addr, fmt.Errorf("compat wrap: AEAD open: %w", err)
+	}
+	if len(plain) > len(p) {
+		return 0, addr, errors.New("compat wrap: dst buffer too small")
+	}
+	copy(p[:len(plain)], plain)
+	return len(plain), addr, nil
+}
+
+func (c *compatWrapPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	wireLen := compatWrapOverhead + len(p)
+
+	bp := compatBufPool.Get().(*[]byte)
+	out := *bp
+	if cap(out) < wireLen {
+		out = make([]byte, wireLen)
+		*bp = out
+	}
+	out = out[:wireLen]
+	defer compatBufPool.Put(bp)
+
+	// RTP header
+	out[0] = compatWrapRTPVer
+	out[1] = compatWrapRTPPT
+	seq := uint16(c.seq.Add(1) - 1)
+	binary.BigEndian.PutUint16(out[2:4], seq)
+	ts := c.timestamp.Add(compatWrapTSStep) - compatWrapTSStep
+	binary.BigEndian.PutUint32(out[4:8], ts)
+	copy(out[8:12], c.ssrc[:])
+
+	noncePos := compatWrapRTPHdrLen
+	copy(out[noncePos:noncePos+4], c.sessionID[:])
+	ctr := c.counter.Add(1) - 1
+	binary.BigEndian.PutUint64(out[noncePos+4:noncePos+compatWrapNonceLen], ctr)
+
+	nonce := out[noncePos : noncePos+compatWrapNonceLen]
+	aad := out[:compatWrapHeaderLen]
+	ctPos := compatWrapHeaderLen
+	copy(out[ctPos:], p)
+	c.ws.aead.Seal(out[ctPos:ctPos], nonce, out[ctPos:ctPos+len(p)], aad)
+
+	if _, err := c.inner.WriteTo(out, addr); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *compatWrapPacketConn) Close() error                       { return c.inner.Close() }
+func (c *compatWrapPacketConn) LocalAddr() net.Addr                { return c.inner.LocalAddr() }
+func (c *compatWrapPacketConn) SetDeadline(t time.Time) error      { return c.inner.SetDeadline(t) }
+func (c *compatWrapPacketConn) SetReadDeadline(t time.Time) error  { return c.inner.SetReadDeadline(t) }
+func (c *compatWrapPacketConn) SetWriteDeadline(t time.Time) error { return c.inner.SetWriteDeadline(t) }
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+diff --git a/server/main.go b/server/main.go  (изменения в main())
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+В функции main() после разбора opts добавить блок перед созданием listener:
+
++	// === Compat v0.11.0: -gen-wrap-key ===
++	if opts.genWrapKey {
++		key, err := GenCompatWrapKey()
++		if err != nil {
++			log.Panicf("%v", err)
++		}
++		fmt.Println(key)
++		return
++	}
+
+ 	// ... существующий код создания ctx, signal ...
+
+ 	// Блок создания listener — добавить ветку wrap перед текущим dtls.Listen:
++	var wrapKey []byte
++	if opts.wrapMode {
++		if opts.wrapKeyHex == "" {
++			log.Panicf("-wrap requires -wrap-key")
++		}
++		wrapKey, err = ParseCompatWrapKey(opts.wrapKeyHex)
++		if err != nil {
++			log.Panicf("%v", err)
++		}
++	}
+
+ 	// Было:
+-	listener, err := dtls.Listen("udp", addr, config)
+-	if err != nil {
+-		panic(err)
+-	}
+ 	// Стало:
++	var listener net.Listener
++	if opts.wrapMode {
++		log.Printf("WRAP mode enabled (compat v0.11.0): accepting only clients with matching -wrap-key")
++		wrapPL, werr := ListenWrappedCompat(addr, wrapKey)
++		if werr != nil {
++			panic(werr)
++		}
++		listener, err = dtls.NewListenerWithOptions(wrapPL, &dtls.Config{
++			Certificates:          []tls.Certificate{certificate},
++			ExtendedMasterSecret:  dtls.RequireExtendedMasterSecret,
++			CipherSuites:          []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
++			ConnectionIDGenerator: dtls.RandomCIDGenerator(8),
++		})
++	} else {
++		listener, err = dtls.Listen("udp", addr, config)
++	}
++	if err != nil {
++		panic(err)
++	}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+diff --git a/client/options.go b/client/options.go
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+ type clientOptions struct {
+ 	// ... существующие поля ...
++	// Compat v0.11.0 wrap-mode
++	wrapMode   bool
++	wrapKeyHex string
++	genWrapKey bool
++
++	// Compat v0.11.0: -vless-bond (bond multiplexing)
++	vlessBond bool
++
++	// Compat v0.11.0: -dns / -dns-servers (теперь убраны, добавляем как no-op)
++	dnsMode    string
++	dnsServers string
++
++	// Compat v0.11.0: -streams-per-cred (прежнее название для credsGroupSize)
++	streamsPerCredLegacy int
+ }
+
+ func newClientFlagSet(program string, output io.Writer) (*flag.FlagSet, *clientOptions) {
+ 	// ... существующие флаги ...
++	// Compat v0.11.0: wrap-mode
++	fs.BoolVar(&opts.wrapMode,   "wrap",         false, "WRAP mode: ChaCha20-XOR obfuscation (compat v0.11.0, requires matching server -wrap-key)")
++	fs.StringVar(&opts.wrapKeyHex,"wrap-key",    "", "32-byte hex key for -wrap (compat v0.11.0)")
++	fs.BoolVar(&opts.genWrapKey, "gen-wrap-key", false, "print fresh -wrap-key and exit (compat v0.11.0)")
++
++	// Compat v0.11.0: -vless-bond (в новой версии bond встроен в -transport=tcp)
++	fs.BoolVar(&opts.vlessBond, "vless-bond", false, "deprecated: bond one VLESS conn across smux sessions (compat v0.11.0, игнорируется)")
++
++	// Compat v0.11.0: -dns / -dns-servers (убраны; теперь используется bschaatsbergen/dnsdialer)
++	fs.StringVar(&opts.dnsMode,    "dns",         "auto", "deprecated: DNS mode (compat v0.11.0, игнорируется)")
++	fs.StringVar(&opts.dnsServers, "dns-servers", "",     "deprecated: DNS servers (compat v0.11.0, игнорируется)")
++
++	// Compat v0.11.0: -streams-per-cred (переименован в -creds-group-size)
++	fs.IntVar(&opts.streamsPerCredLegacy, "streams-per-cred", 0,
++		"deprecated alias for -creds-group-size (compat v0.11.0)")
+ }
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+diff --git a/client/main.go b/client/main.go  (изменения в main())
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+В начале main(), после parseClientOptions:
+
++	// === Compat v0.11.0: -gen-wrap-key ===
++	if opts.genWrapKey {
++		key, err := GenCompatWrapKey()   // функция из wrap_compat.go (client-side)
++		if err != nil {
++			log.Panicf("%v", err)
++		}
++		fmt.Println(key)
++		return
++	}
++
++	// === Compat v0.11.0: -streams-per-cred → credsGroupSize ===
++	if opts.streamsPerCredLegacy > 0 && opts.credsGroupSize == 12 { // 12 = дефолт
++		opts.credsGroupSize = opts.streamsPerCredLegacy
++	}
++
++	// === Compat v0.11.0: -vless-bond ===
++	// В v0.11.0 -vless-bond бондировал TCP-соединения через smux.
++	// В v1.8.3 это встроено в -transport=tcp + -tcp-flavor=legacy.
++	// Переводим автоматически:
++	if opts.vlessBond && opts.transport == "datagram" {
++		log.Printf("compat: -vless-bond detected, switching to -transport=tcp -tcp-flavor=legacy")
++		opts.transport = "tcp"
++		opts.tcpFlavor = "legacy"
++	}
+
+ // Блок инициализации DTLS-диалера — добавить wrap поверх него:
++	// === Compat v0.11.0: -wrap / -wrap-key ===
++	// Если wrap-mode включён, оборачиваем UDP PacketConn в ChaCha20-XOR слой
++	// перед тем, как передать его DTLS. Логика аналогична client/wrap.go из v0.11.0.
++	if opts.wrapMode {
++		if opts.wrapKeyHex == "" {
++			log.Panicf("-wrap requires -wrap-key")
++		}
++		wrapKey, err := ParseCompatWrapKey(opts.wrapKeyHex)
++		if err != nil {
++			log.Panicf("%v", err)
++		}
++		// appDialer переопределяем через DialContext hook, оборачивающий
++		// raw UDP conn в compatWrapClientConn перед DTLS-рукопожатием.
++		// Подробная реализация — в wrap_compat_client.go (см. ниже).
++		setCompatWrapDialer(wrapKey)
++	}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+diff --git a/client/wrap_compat_client.go b/client/wrap_compat_client.go  (новый файл)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+--- /dev/null
++++ b/client/wrap_compat_client.go
+
+// wrap_compat_client.go — клиентская сторона ChaCha20-XOR обертки (compat v0.11.0).
+// Алгоритм идентичен client/wrap.go из v0.11.0:
+//   client MSB sessionID/SSRC = 0; server MSB = 1.
+
+package main
+
+import (
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/crypto/chacha20poly1305"
+)
+
+const (
+	clientWrapKeyLen    = 32
+	clientWrapRTPHdrLen = 12
+	clientWrapNonceLen  = 12
+	clientWrapHeaderLen = clientWrapRTPHdrLen + clientWrapNonceLen
+	clientWrapOverhead  = clientWrapHeaderLen + 16 // +tagLen
+	clientWrapRTPVer    = 0x80
+	clientWrapRTPPT     = 0x6F
+	clientWrapTSStep    = 960
+)
+
+var clientWrapBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 2048+clientWrapOverhead)
+		return &b
+	},
+}
+
+type clientWrapState struct {
+	aead cipher.AEAD
+}
+
+func newClientWrapState(key []byte) (*clientWrapState, error) {
+	aead, err := chacha20poly1305.New(key)
+	if err != nil {
+		return nil, fmt.Errorf("client wrap aead: %w", err)
+	}
+	return &clientWrapState{aead: aead}, nil
+}
+
+// ParseCompatWrapKey (client-side) — декодирует hex-ключ.
+func ParseCompatWrapKey(hexKey string) ([]byte, error) {
+	var key [clientWrapKeyLen]byte
+	n, err := fmt.Sscanf(hexKey, "%x", &key)
+	_ = n
+	if err != nil || len(hexKey) != clientWrapKeyLen*2 {
+		b, e2 := hex.DecodeString(hexKey)
+		if e2 != nil || len(b) != clientWrapKeyLen {
+			return nil, fmt.Errorf("-wrap-key: must be %d hex chars", clientWrapKeyLen*2)
+		}
+		return b, nil
+	}
+	return key[:], nil
+}
+
+// GenCompatWrapKey (client-side) — генерирует свежий ключ.
+func GenCompatWrapKey() (string, error) {
+	k := make([]byte, clientWrapKeyLen)
+	if _, err := rand.Read(k); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", k), nil
+}
+
+// clientWrapConn оборачивает net.Conn в ChaCha20-XOR слой.
+type clientWrapConn struct {
+	net.Conn
+	ws        *clientWrapState
+	sessionID [4]byte
+	ssrc      [4]byte
+	counter   atomic.Uint64
+	seq       atomic.Uint32
+	timestamp atomic.Uint32
+}
+
+func newClientWrapConn(inner net.Conn, ws *clientWrapState) (*clientWrapConn, error) {
+	c := &clientWrapConn{Conn: inner, ws: ws}
+	var rnd [14]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return nil, err
+	}
+	copy(c.sessionID[:], rnd[0:4])
+	copy(c.ssrc[:], rnd[4:8])
+	c.sessionID[0] &^= 0x80 // client: MSB = 0
+	c.ssrc[0] &^= 0x80
+	c.seq.Store(uint32(binary.BigEndian.Uint16(rnd[8:10])))
+	c.timestamp.Store(binary.BigEndian.Uint32(rnd[10:14]))
+
+	var cb [8]byte
+	if _, err := rand.Read(cb[:]); err != nil {
+		return nil, err
+	}
+	c.counter.Store(binary.BigEndian.Uint64(cb[:]))
+	return c, nil
+}
+
+func (c *clientWrapConn) Write(p []byte) (int, error) {
+	wireLen := clientWrapOverhead + len(p)
+	bp := clientWrapBufPool.Get().(*[]byte)
+	out := *bp
+	if cap(out) < wireLen {
+		out = make([]byte, wireLen)
+		*bp = out
+	}
+	out = out[:wireLen]
+	defer clientWrapBufPool.Put(bp)
+
+	out[0] = clientWrapRTPVer
+	out[1] = clientWrapRTPPT
+	seq := uint16(c.seq.Add(1) - 1)
+	binary.BigEndian.PutUint16(out[2:4], seq)
+	ts := c.timestamp.Add(clientWrapTSStep) - clientWrapTSStep
+	binary.BigEndian.PutUint32(out[4:8], ts)
+	copy(out[8:12], c.ssrc[:])
+
+	noncePos := clientWrapRTPHdrLen
+	copy(out[noncePos:noncePos+4], c.sessionID[:])
+	ctr := c.counter.Add(1) - 1
+	binary.BigEndian.PutUint64(out[noncePos+4:noncePos+clientWrapNonceLen], ctr)
+
+	nonce := out[noncePos : noncePos+clientWrapNonceLen]
+	aad := out[:clientWrapHeaderLen]
+	ctPos := clientWrapHeaderLen
+	copy(out[ctPos:], p)
+	c.ws.aead.Seal(out[ctPos:ctPos], nonce, out[ctPos:ctPos+len(p)], aad)
+
+	_, err := c.Conn.Write(out)
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *clientWrapConn) Read(p []byte) (int, error) {
+	bp := clientWrapBufPool.Get().(*[]byte)
+	buf := *bp
+	need := len(p) + clientWrapOverhead
+	if cap(buf) < need {
+		buf = make([]byte, need)
+		*bp = buf
+	}
+	defer clientWrapBufPool.Put(bp)
+
+	n, err := c.Conn.Read(buf[:cap(buf)])
+	if err != nil {
+		return 0, err
+	}
+	wire := buf[:n]
+	if len(wire) < clientWrapOverhead {
+		return 0, errors.New("client wrap: packet too short")
+	}
+	nonce := wire[clientWrapRTPHdrLen : clientWrapRTPHdrLen+clientWrapNonceLen]
+	aad := wire[:clientWrapHeaderLen]
+	ct := wire[clientWrapHeaderLen:]
+
+	plain, err := c.ws.aead.Open(ct[:0], nonce, ct, aad)
+	if err != nil {
+		return 0, fmt.Errorf("client wrap: AEAD open: %w", err)
+	}
+	if len(plain) > len(p) {
+		return 0, errors.New("client wrap: dst buffer too small")
+	}
+	copy(p[:len(plain)], plain)
+	return len(plain), nil
+}
+
+// activeClientWrapState хранит активный ключ для wrap-mode,
+// чтобы dtlsDialWithWrap мог использовать его при установлении соединения.
+var (
+	activeClientWrapState *clientWrapState
+	activeClientWrapMu    sync.Mutex
+)
+
+// setCompatWrapDialer устанавливает wrap-state для использования при DTLS-дозвоне.
+func setCompatWrapDialer(key []byte) {
+	ws, err := newClientWrapState(key)
+	if err != nil {
+		panic(err)
+	}
+	activeClientWrapMu.Lock()
+	activeClientWrapState = ws
+	activeClientWrapMu.Unlock()
+}
+
+// WrapConnIfEnabled оборачивает соединение в ChaCha20-XOR слой, если wrap-mode активен.
+// Вызывать сразу после установки raw UDP-соединения, до DTLS-рукопожатия.
+func WrapConnIfEnabled(conn net.Conn) (net.Conn, error) {
+	activeClientWrapMu.Lock()
+	ws := activeClientWrapState
+	activeClientWrapMu.Unlock()
+	if ws == nil {
+		return conn, nil
+	}
+	return newClientWrapConn(conn, ws)
+}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ИНТЕГРАЦИЯ WrapConnIfEnabled В DTLS-ДИАЛЕР КЛИЕНТА
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Найти в client/main.go место, где создаётся dtls.Client / dtls.Dial
+(примерно строка ~902 в v0.11.0, аналог в v1.8.3 — функция maintainVLESSSession
+или createDTLSConn), и добавить:
+
+  rawConn, err := net.DialUDP("udp", nil, serverAddr)   // уже есть
+  // -- НОВОЕ: wrap-compat v0.11.0 --
+  wrappedConn, err := WrapConnIfEnabled(rawConn)
+  if err != nil { ... }
+  // -- передаём wrappedConn вместо rawConn в dtls.Client --
+  dtlsConn, err := dtls.Client(wrappedConn, dtlsConfig)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+СВОДКА ВСЕХ ИЗМЕНЕНИЙ ПРОТОКОЛА (v0.11.0 → v1.8.3)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+┌──────────────────────────────┬─────────────────────────┬──────────────────────────────────────────┐
+│ Аспект                       │ v0.11.0                 │ v1.8.3-wv-r5                             │
+├──────────────────────────────┼─────────────────────────┼──────────────────────────────────────────┤
+│ Идентификация сессии         │ нет (mainline only)      │ protobuf ClientHello/ServerHello         │
+│ Мultiplexing (mu)            │ нет                     │ есть (-session-mode=mu/auto)             │
+│ TCP transport                │ -vless (KCP+smux)       │ -transport=tcp (direct-smux или KCP+smux)│
+│ TCP flavor                   │ всегда KCP+smux         │ negotiated: direct-smux (дефолт)         │
+│ Bond                         │ -vless-bond (VLB1 proto)│ встроено в TCP transport                 │
+│ Wrap (obfuscation)           │ -wrap/-wrap-key         │ УДАЛЕНО → compat patch восстанавливает  │
+│ DNS                          │ -dns/-dns-servers (DoH) │ bschaatsbergen/dnsdialer (transparent)   │
+│ Streams per identity         │ -streams-per-cred       │ -creds-group-size                        │
+│ Captcha solver               │ авто + manual           │ -captcha-solver=v1|v2                    │
+│ Yandex support               │ нет                     │ -yandex-link                             │
+│ WB Stream                    │ нет                     │ -wb-stream-room-id и др.                 │
+│ Room exchange                │ нет                     │ CLIENT_HELLO_TYPE_ROOM_EXCHANGE          │
+│ Control heartbeat            │ нет                     │ есть (раз в 60 сек)                      │
+│ Session proto magic          │ нет                     │ 0x57 0x56 0x4d 0x58 0x01 + kind byte    │
+│ Bond magic                   │ "VLB1" (0x56 4C 42 31) │ не используется отдельно                 │
+└──────────────────────────────┴─────────────────────────┴──────────────────────────────────────────┘
+
+НАПРАВЛЕНИЯ СОВМЕСТИМОСТИ ПОСЛЕ ПАТЧА:
+  ✅ Старый клиент v0.11.0 + -wrap → новый сервер v1.8.3 + -wrap
+  ✅ Старый клиент v0.11.0 без -wrap → новый сервер v1.8.3 (mainline path)
+  ✅ Новый клиент v1.8.3 → новый сервер v1.8.3 (все возможности)
+  ✅ Новый клиент v1.8.3 с -wrap → старый сервер v0.11.0 + -wrap
+  ⚠️  Старый клиент v0.11.0 + -vless-bond → автоматически маппится на -transport=tcp -tcp-flavor=legacy
+  ❌  Mu-protocol (session multiplexing) — только v1.8.3, v0.11.0 не поддерживает
+  ❌  WB Stream / Room Exchange — только v1.8.3
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ПРИМЕНЕНИЕ ПАТЧА
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+1. Скопировать вручную (или применить как unified diff):
+   cp server/wrap_compat.go        → в vk-turn-proxy-1.8.3-wv-r5/server/
+   cp client/wrap_compat_client.go → в vk-turn-proxy-1.8.3-wv-r5/client/
+
+2. Применить изменения к server/options.go, server/main.go,
+   client/options.go, client/main.go согласно диффам выше.
+
+3. Добавить вызов WrapConnIfEnabled в DTLS-диалер клиента
+   (место указано в разделе «ИНТЕГРАЦИЯ»).
+
+4. go build ./server ./client

@@ -1,0 +1,110 @@
+// Фрагмент для client/options.go и client/main.go — compat-флаги v0.11.0.
+//
+// ═══════════════════════════════════════════════════════════════
+// client/options.go — добавить поля в struct clientOptions:
+// ═══════════════════════════════════════════════════════════════
+//
+//   // Compat v0.11.0: ChaCha20-XOR wrap-mode
+//   wrapMode   bool
+//   wrapKeyHex string
+//   genWrapKey bool
+//
+//   // Compat v0.11.0: -vless-bond (маппится на -transport=tcp -tcp-flavor=legacy)
+//   vlessBond bool
+//
+//   // Compat v0.11.0: -streams-per-cred (переименован в -creds-group-size)
+//   streamsPerCredLegacy int
+//
+//   // Compat v0.11.0: -dns / -dns-servers (теперь убраны, принимаем как no-op)
+//   dnsModeLegacy    string
+//   dnsServersLegacy string
+//
+// ═══════════════════════════════════════════════════════════════
+// client/options.go — добавить флаги в newClientFlagSet():
+// ═══════════════════════════════════════════════════════════════
+//
+//   // Compat v0.11.0
+//   fs.BoolVar(&opts.wrapMode,            "wrap",            false, "WRAP mode: ChaCha20-XOR (compat v0.11.0)")
+//   fs.StringVar(&opts.wrapKeyHex,        "wrap-key",        "",    "32-byte hex key for -wrap (compat v0.11.0)")
+//   fs.BoolVar(&opts.genWrapKey,          "gen-wrap-key",    false, "print fresh -wrap-key and exit (compat v0.11.0)")
+//   fs.BoolVar(&opts.vlessBond,           "vless-bond",      false, "deprecated: bond TCP conn across smux sessions (compat v0.11.0)")
+//   fs.IntVar(&opts.streamsPerCredLegacy, "streams-per-cred",0,     "deprecated alias for -creds-group-size (compat v0.11.0)")
+//   fs.StringVar(&opts.dnsModeLegacy,     "dns",             "auto","deprecated: DNS mode (compat v0.11.0, игнорируется)")
+//   fs.StringVar(&opts.dnsServersLegacy,  "dns-servers",     "",    "deprecated: DNS servers (compat v0.11.0, игнорируется)")
+//
+// ═══════════════════════════════════════════════════════════════
+// client/main.go — добавить в начало func main() после parseClientOptions:
+// ═══════════════════════════════════════════════════════════════
+//
+//   // --- Compat v0.11.0: -gen-wrap-key ---
+//   if opts.genWrapKey {
+//       key, err := GenCompatClientWrapKey()
+//       if err != nil {
+//           log.Panicf("gen-wrap-key: %v", err)
+//       }
+//       fmt.Println(key)
+//       return
+//   }
+//
+//   // --- Compat v0.11.0: -streams-per-cred → credsGroupSize ---
+//   // Применяем только если credsGroupSize не был явно задан пользователем
+//   // (дефолт 12 означает "не задан явно").
+//   if opts.streamsPerCredLegacy > 0 && opts.credsGroupSize == 12 {
+//       log.Printf("compat: -streams-per-cred=%d → -creds-group-size=%d", opts.streamsPerCredLegacy, opts.streamsPerCredLegacy)
+//       opts.credsGroupSize = opts.streamsPerCredLegacy
+//   }
+//
+//   // --- Compat v0.11.0: -vless-bond → -transport=tcp -tcp-flavor=legacy ---
+//   // В v0.11.0 -vless-bond активировал bond-мультиплексирование через VLB1-протокол.
+//   // В v1.8.3 тот же эффект достигается через -transport=tcp -tcp-flavor=legacy.
+//   if opts.vlessBond {
+//       log.Printf("compat: -vless-bond detected → switching to -transport=tcp -tcp-flavor=legacy")
+//       if opts.transport == "datagram" { // не переопределять явно заданный transport
+//           opts.transport = "tcp"
+//       }
+//       if opts.tcpFlavor == "auto" { // не переопределять явно заданный flavor
+//           opts.tcpFlavor = "legacy"
+//       }
+//   }
+//
+//   // --- Compat v0.11.0: -wrap / -wrap-key ---
+//   // Активируем ChaCha20-XOR wrap перед DTLS-рукопожатием.
+//   if opts.wrapMode {
+//       if opts.wrapKeyHex == "" {
+//           log.Panicf("-wrap requires -wrap-key")
+//       }
+//       wrapKey, err := ParseCompatClientWrapKey(opts.wrapKeyHex)
+//       if err != nil {
+//           log.Panicf("%v", err)
+//       }
+//       setCompatWrapDialer(wrapKey)
+//       log.Printf("compat: WRAP mode enabled (ChaCha20-XOR, compat v0.11.0)")
+//   }
+//
+// ═══════════════════════════════════════════════════════════════
+// client/main.go — добавить WrapConnIfEnabled в DTLS-диалер:
+// ═══════════════════════════════════════════════════════════════
+//
+// Найти место создания DTLS-соединения (функция maintainVLESSSession
+// или аналог в client/tcp_mode.go / client/main.go).
+// Пример до патча:
+//
+//   udpConn, err := net.DialUDP("udp", localAddr, remoteAddr)
+//   ...
+//   dtlsConn, err := dtls.Client(udpConn, dtlsConfig)
+//
+// Пример после патча:
+//
+//   udpConn, err := net.DialUDP("udp", localAddr, remoteAddr)
+//   if err != nil { ... }
+//   // ── COMPAT v0.11.0: wrap ──────────────────────────────────
+//   var transportConn net.Conn = udpConn
+//   transportConn, err = WrapConnIfEnabled(udpConn)
+//   if err != nil { log.Printf("wrap conn failed: %v", err); return }
+//   // ─────────────────────────────────────────────────────────
+//   dtlsConn, err := dtls.Client(transportConn, dtlsConfig)
+//
+// В v1.8.3 DTLS-диалер находится в нескольких местах:
+//   client/tcp_mode.go  — maintainTCPSession()
+//   client/main.go      — createDTLSConn() / maintainMainlineSession()
+// Нужно добавить WrapConnIfEnabled во все точки создания dtls.Client().

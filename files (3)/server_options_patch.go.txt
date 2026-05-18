@@ -1,0 +1,62 @@
+// Фрагмент для server/options.go — добавить поля и флаги wrap-compat v0.11.0.
+//
+// 1. В struct serverOptions добавить поля:
+//
+//   // Compat v0.11.0: ChaCha20-XOR wrap-mode
+//   wrapMode   bool
+//   wrapKeyHex string
+//   genWrapKey bool
+//
+// 2. В newServerFlagSet() добавить флаги перед fs.Usage:
+//
+//   fs.BoolVar(&opts.wrapMode,    "wrap",         false, "WRAP mode: ChaCha20-XOR obfuscation (compat v0.11.0 clients)")
+//   fs.StringVar(&opts.wrapKeyHex,"wrap-key",     "",    "32-byte hex shared key for -wrap (64 hex chars, compat v0.11.0)")
+//   fs.BoolVar(&opts.genWrapKey,  "gen-wrap-key", false, "print a fresh 64-character hex key for -wrap-key and exit")
+//
+// 3. В server/main.go в func main() — вставить ДО создания listener:
+//
+//   if opts.genWrapKey {
+//       key, err := GenCompatWrapKey()
+//       if err != nil {
+//           log.Panicf("gen-wrap-key: %v", err)
+//       }
+//       fmt.Println(key)
+//       return
+//   }
+//
+//   var wrapKey []byte
+//   if opts.wrapMode {
+//       if opts.wrapKeyHex == "" {
+//           log.Panicf("-wrap requires -wrap-key")
+//       }
+//       var err error
+//       wrapKey, err = ParseCompatWrapKey(opts.wrapKeyHex)
+//       if err != nil {
+//           log.Panicf("%v", err)
+//       }
+//   }
+//
+// 4. Заменить dtls.Listen на условный блок:
+//
+//   var listener net.Listener
+//   if opts.wrapMode {
+//       log.Printf("WRAP mode enabled (compat v0.11.0): only clients with matching -wrap-key are accepted")
+//       wrapPL, werr := ListenWrappedCompat(addr, wrapKey)
+//       if werr != nil {
+//           panic(werr)
+//       }
+//       listener, err = dtls.NewListenerWithOptions(wrapPL, &dtls.Config{
+//           Certificates:          []tls.Certificate{certificate},
+//           ExtendedMasterSecret:  dtls.RequireExtendedMasterSecret,
+//           CipherSuites:          []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+//           ConnectionIDGenerator: dtls.RandomCIDGenerator(8),
+//       })
+//   } else {
+//       listener, err = dtls.Listen("udp", addr, config)
+//   }
+//   if err != nil {
+//       panic(err)
+//   }
+//
+// ПРИМЕЧАНИЕ: импорт "crypto/tls" уже должен быть в server/main.go.
+// Если нет — добавить.
